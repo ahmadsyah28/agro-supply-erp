@@ -1,0 +1,1796 @@
+openapi: 3.0.3
+info:
+  title: PT AgroSupply ERP API
+  version: 1.0.0
+  description: |
+    Dokumentasi OpenAPI Specification berdasarkan **implementasi aktual** backend PT AgroSupply ERP (Go `net/http` + PostgreSQL).
+
+    ### Autentikasi & RBAC
+    - Endpoint terproteksi menggunakan **JWT Bearer Token** (`Authorization: Bearer <token>`) yang diperoleh dari `POST /api/v1/auth/login` (masa berlaku 24 jam).
+    - Role yang tersedia: `ADMIN`, `PURCHASING`, `MANAGER`, `WAREHOUSE`.
+    - Role `ADMIN` secara otomatis memiliki akses ke seluruh endpoint yang diproteksi `RequireRole`.
+
+    ### Catatan Perilaku Aktual
+    - Semua response dibungkus dalam envelope `APIResponse` (`status`, `data`, opsional `meta`, atau `error`).
+    - Endpoint `DELETE` pada `products` dan `suppliers` melakukan **soft delete** (`is_active = false`) dan mengembalikan HTTP `200 OK`.
+    - Endpoint list saat ini mengembalikan seluruh data tanpa pagination (helper `PaginationMeta` tersedia di backend, namun belum aktif di endpoint list).
+    - **Temuan Validasi vs Database (`products`)**: Validasi aplikasi Go membatasi `sku` maksimal 100 karakter dan `unit` maksimal 50 karakter, sedangkan schema PostgreSQL menggunakan `VARCHAR(64)` untuk `sku` dan `VARCHAR(32)` untuk `unit`.
+
+servers:
+  - url: http://localhost:8080
+    description: Local Development Server
+
+tags:
+  - name: Health
+    description: Liveness dan Readiness probes (Public)
+  - name: Auth & Users
+    description: Autentikasi JWT dan manajemen pengguna (RBAC)
+  - name: Products
+    description: Master data produk (CRUD & Soft Delete)
+  - name: Suppliers
+    description: Master data pemasok (CRUD, filter aktif, & Soft Delete)
+  - name: Purchase Requests
+    description: Pengajuan pembelian (DRAFT -> SUBMITTED -> APPROVED / REJECTED)
+  - name: Purchase Orders
+    description: Pesanan resmi ke supplier (DRAFT -> APPROVED -> PARTIALLY_RECEIVED / COMPLETED / CANCELLED)
+  - name: Inventory & Goods Receipts
+    description: Penerimaan barang (QC) dan buku besar pergerakan stok
+
+paths:
+  # ==================== HEALTH ====================
+  /health/live:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: Memeriksa apakah HTTP server aplikasi aktif.
+      operationId: healthLive
+      responses:
+        "200":
+          description: Server aktif
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/HealthLiveData"
+
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Memeriksa apakah koneksi database PostgreSQL sehat (timeout ping 3 detik).
+      operationId: healthReady
+      responses:
+        "200":
+          description: Server dan database siap
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/HealthReadyData"
+        "503":
+          description: Database tidak tersedia (`DATABASE_UNAVAILABLE`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # ==================== AUTH & USERS ====================
+  /api/v1/auth/login:
+    post:
+      tags: [Auth & Users]
+      summary: Login pengguna
+      description: Memverifikasi `username` dan `password`, lalu mengembalikan JWT token (HS256, berlaku 24 jam) beserta profil user.
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Login berhasil
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          description: Kredensial salah (`INVALID_CREDENTIALS`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Akun pengguna nonaktif (`USER_INACTIVE`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth & Users]
+      summary: Ambil profil user yang sedang login
+      description: Mengambil profil user berdasarkan `user_id` pada JWT claims.
+      operationId: getMe
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Profil pengguna
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/UserDTO"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth & Users]
+      summary: Daftarkan pengguna baru (ADMIN)
+      description: Hanya dapat diakses oleh role `ADMIN`.
+      operationId: registerUser
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Pengguna berhasil dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/UserDTO"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/users:
+    get:
+      tags: [Auth & Users]
+      summary: Daftar semua pengguna (ADMIN)
+      description: Hanya dapat diakses oleh role `ADMIN`.
+      operationId: listUsers
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Daftar pengguna
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/UserDTO"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/users/{id}/status:
+    put:
+      tags: [Auth & Users]
+      summary: Aktifkan / nonaktifkan pengguna (ADMIN)
+      description: Hanya dapat diakses oleh role `ADMIN`.
+      operationId: updateUserStatus
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserStatusRequest"
+      responses:
+        "200":
+          description: Status pengguna diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/UpdateUserStatusData"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  # ==================== PRODUCTS ====================
+  /api/v1/products:
+    get:
+      tags: [Products]
+      summary: Ambil daftar seluruh produk
+      description: |
+        Mengembalikan seluruh produk (baik aktif maupun nonaktif), diurutkan `ORDER BY id DESC`.
+        Tidak memiliki query parameter filter atau pagination pada implementasi saat ini.
+        Dapat diakses oleh semua role yang terautentikasi.
+      operationId: listProducts
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Daftar produk (array kosong `[]` jika belum ada data)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      tags: [Products]
+      summary: Buat produk baru (PURCHASING / ADMIN)
+      description: |
+        Membuat master produk baru dengan `is_active = true`.
+        Memerlukan role `PURCHASING` atau `ADMIN`.
+        SKU harus unik (duplikasi mengembalikan `409 SKU_EXISTS`).
+      operationId: createProduct
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProductRequest"
+      responses:
+        "201":
+          description: Produk berhasil dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/products/{id}:
+    get:
+      tags: [Products]
+      summary: Ambil detail produk berdasarkan ID
+      description: Dapat diakses oleh semua role yang terautentikasi.
+      operationId: getProductById
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Detail produk ditemukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    put:
+      tags: [Products]
+      summary: Perbarui data produk (PURCHASING / ADMIN)
+      description: |
+        Memperbarui `name`, `unit`, dan opsional `is_active`. Field `sku` bersifat immutable (tidak dapat diubah lewat endpoint ini).
+        Memerlukan role `PURCHASING` atau `ADMIN`.
+      operationId: updateProduct
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProductRequest"
+      responses:
+        "200":
+          description: Produk berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+    delete:
+      tags: [Products]
+      summary: Nonaktifkan produk / Soft Delete (PURCHASING / ADMIN)
+      description: |
+        Melakukan **soft delete** dengan mengubah `is_active = false` agar integritas referensial di PR, PO, GR, dan Inventory Ledger tetap terjaga.
+        Memerlukan role `PURCHASING` atau `ADMIN`.
+      operationId: deleteProduct
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Produk berhasil dinonaktifkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/MessageData"
+              example:
+                status: success
+                data:
+                  message: Produk berhasil dinonaktifkan
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  # ==================== SUPPLIERS ====================
+  /api/v1/suppliers:
+    get:
+      tags: [Suppliers]
+      summary: Ambil daftar supplier
+      description: Mendukung filter opsional `?active=true` untuk hanya menampilkan supplier yang aktif.
+      operationId: listSuppliers
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: active
+          in: query
+          required: false
+          description: Jika bernilai `true`, hanya mengembalikan supplier dengan `is_active = true`.
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Daftar supplier
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Supplier"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      tags: [Suppliers]
+      summary: Buat supplier baru (PURCHASING / ADMIN)
+      operationId: createSupplier
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSupplierRequest"
+      responses:
+        "201":
+          description: Supplier berhasil dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Supplier"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/suppliers/{id}:
+    get:
+      tags: [Suppliers]
+      summary: Ambil detail supplier berdasarkan ID
+      operationId: getSupplierById
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Detail supplier
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Supplier"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    put:
+      tags: [Suppliers]
+      summary: Perbarui data supplier (PURCHASING / ADMIN)
+      operationId: updateSupplier
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSupplierRequest"
+      responses:
+        "200":
+          description: Supplier berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Supplier"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+    delete:
+      tags: [Suppliers]
+      summary: Nonaktifkan supplier / Soft Delete (PURCHASING / ADMIN)
+      operationId: deleteSupplier
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Supplier berhasil dinonaktifkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/MessageData"
+              example:
+                status: success
+                data:
+                  message: Supplier berhasil dinonaktifkan
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  # ==================== PURCHASE REQUESTS ====================
+  /api/v1/purchase-requests:
+    get:
+      tags: [Purchase Requests]
+      summary: Ambil daftar Purchase Request
+      operationId: listPurchaseRequests
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Daftar PR
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PurchaseRequest"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      tags: [Purchase Requests]
+      summary: Buat Purchase Request baru (PURCHASING / ADMIN)
+      description: Membuat PR berstatus `DRAFT`. Semua produk pada item harus ada dan aktif (`is_active = true`).
+      operationId: createPurchaseRequest
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePRRequest"
+      responses:
+        "201":
+          description: PR berhasil dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseRequest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/purchase-requests/{id}:
+    get:
+      tags: [Purchase Requests]
+      summary: Ambil detail Purchase Request berdasarkan ID
+      operationId: getPurchaseRequestById
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Detail PR beserta items
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseRequest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/purchase-requests/{id}/submit:
+    post:
+      tags: [Purchase Requests]
+      summary: Ajukan PR (DRAFT -> SUBMITTED) (PURCHASING / ADMIN)
+      operationId: submitPurchaseRequest
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: PR berhasil diajukan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseRequest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/purchase-requests/{id}/approve:
+    post:
+      tags: [Purchase Requests]
+      summary: Setujui PR (SUBMITTED -> APPROVED) (MANAGER / ADMIN)
+      operationId: approvePurchaseRequest
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: PR berhasil disetujui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseRequest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/purchase-requests/{id}/reject:
+    post:
+      tags: [Purchase Requests]
+      summary: Tolak PR (SUBMITTED -> REJECTED) (MANAGER / ADMIN)
+      operationId: rejectPurchaseRequest
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: PR berhasil ditolak
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseRequest"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  # ==================== PURCHASE ORDERS ====================
+  /api/v1/purchase-orders:
+    get:
+      tags: [Purchase Orders]
+      summary: Ambil daftar Purchase Order
+      operationId: listPurchaseOrders
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Daftar PO
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      tags: [Purchase Orders]
+      summary: Buat Purchase Order baru (PURCHASING / ADMIN)
+      description: Memvalidasi supplier aktif, produk aktif, dan status PR (jika `purchase_request_id` diisi, PR harus `APPROVED`).
+      operationId: createPurchaseOrder
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePORequest"
+      responses:
+        "201":
+          description: PO berhasil dibuat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseOrder"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+
+  /api/v1/purchase-orders/{id}:
+    get:
+      tags: [Purchase Orders]
+      summary: Ambil detail Purchase Order berdasarkan ID
+      operationId: getPurchaseOrderById
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Detail PO beserta items
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseOrder"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/purchase-orders/{id}/approve:
+    post:
+      tags: [Purchase Orders]
+      summary: Setujui PO (DRAFT -> APPROVED) (MANAGER / ADMIN)
+      operationId: approvePurchaseOrder
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: PO berhasil disetujui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseOrder"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/purchase-orders/{id}/cancel:
+    post:
+      tags: [Purchase Orders]
+      summary: Batalkan PO (MANAGER / ADMIN)
+      operationId: cancelPurchaseOrder
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: PO berhasil dibatalkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/PurchaseOrder"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  # ==================== INVENTORY & GOODS RECEIPTS ====================
+  /api/v1/inventory/stock:
+    get:
+      tags: [Inventory & Goods Receipts]
+      summary: Ambil ringkasan saldo stok terkini per produk
+      operationId: getStockSummary
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Ringkasan stok per produk
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/StockSummary"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/inventory/ledger:
+    get:
+      tags: [Inventory & Goods Receipts]
+      summary: Ambil riwayat transaksi stok (Inventory Ledger)
+      description: Mendukung filter opsional `?product_id={id}` (jika tidak valid/<=0 akan diabaikan dan menampilkan semua).
+      operationId: listInventoryLedger
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: product_id
+          in: query
+          required: false
+          description: Filter riwayat transaksi berdasarkan ID produk.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Riwayat transaksi stok
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/InventoryTransaction"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/goods-receipts:
+    get:
+      tags: [Inventory & Goods Receipts]
+      summary: Ambil daftar Goods Receipt
+      operationId: listGoodsReceipts
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Daftar Goods Receipt
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/GoodsReceipt"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+    post:
+      tags: [Inventory & Goods Receipts]
+      summary: Catat penerimaan barang / Goods Receipt (WAREHOUSE / ADMIN)
+      description: |
+        Mencatat penerimaan fisik & QC terhadap PO yang berstatus `APPROVED` atau `PARTIALLY_RECEIVED`.
+        Aturan validasi: `received_quantity == accepted_quantity + rejected_quantity` (toleransi 0.001), dan `rejection_reason` wajib diisi jika `rejected_quantity > 0`.
+      operationId: createGoodsReceipt
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateGRRequest"
+      responses:
+        "201":
+          description: Goods Receipt berhasil dicatat
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/GoodsReceipt"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+
+  /api/v1/goods-receipts/{id}:
+    get:
+      tags: [Inventory & Goods Receipts]
+      summary: Ambil detail Goods Receipt berdasarkan ID
+      operationId: getGoodsReceiptById
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PathID"
+      responses:
+        "200":
+          description: Detail Goods Receipt beserta items
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/GoodsReceipt"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Masukkan JWT token yang diperoleh dari `POST /api/v1/auth/login`.
+
+  parameters:
+    PathID:
+      name: id
+      in: path
+      required: true
+      description: ID resource (bilangan bulat positif `int64 > 0`).
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+
+  responses:
+    BadRequestError:
+      description: Request tidak valid (`INVALID_JSON`, `INVALID_ID`, `VALIDATION_ERROR`, `INVALID_ROLE`, `INVALID_TRANSITION`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnauthorizedError:
+      description: Token tidak ada, format salah, atau sudah kedaluwarsa (`UNAUTHORIZED`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            status: error
+            error:
+              code: UNAUTHORIZED
+              message: Token autentikasi tidak ditemukan. Silakan login terlebih dahulu.
+    ForbiddenError:
+      description: Role pengguna tidak memiliki izin (`FORBIDDEN`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            status: error
+            error:
+              code: FORBIDDEN
+              message: "Akses ditolak: Peran Anda tidak memiliki izin untuk melakukan tindakan ini."
+    NotFoundError:
+      description: Resource tidak ditemukan (`NOT_FOUND`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ConflictError:
+      description: Konflik data unik (`SKU_EXISTS`, `USER_EXISTS`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnprocessableEntityError:
+      description: Pelanggaran aturan bisnis (`BUSINESS_RULE_VIOLATION`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InternalServerError:
+      description: Kesalahan internal server (`INTERNAL_ERROR`, `INTERNAL_SERVER_ERROR`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    # --- Envelopes ---
+    SuccessEnvelope:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          example: nama produk wajib diisi
+        details:
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      required: [status, error]
+      properties:
+        status:
+          type: string
+          enum: [error]
+          example: error
+        error:
+          $ref: "#/components/schemas/APIError"
+
+    MessageData:
+      type: object
+      properties:
+        message:
+          type: string
+
+    # --- Health ---
+    HealthLiveData:
+      type: object
+      properties:
+        status:
+          type: string
+          example: alive
+        timestamp:
+          type: string
+          format: date-time
+
+    HealthReadyData:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ready
+        database:
+          type: string
+          example: connected
+        timestamp:
+          type: string
+          format: date-time
+
+    # --- Auth & Users ---
+    Role:
+      type: string
+      enum: [ADMIN, PURCHASING, MANAGER, WAREHOUSE]
+
+    UserDTO:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        email:
+          type: string
+          format: email
+        full_name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: admin
+        password:
+          type: string
+          format: password
+          example: password123
+
+    RegisterRequest:
+      type: object
+      required: [username, email, password, full_name, role]
+      properties:
+        username:
+          type: string
+          example: purchasing2
+        email:
+          type: string
+          format: email
+          example: purchasing2@agrosupply.local
+        password:
+          type: string
+          format: password
+          minLength: 6
+          example: password123
+        full_name:
+          type: string
+          example: Andi Purchasing
+        role:
+          $ref: "#/components/schemas/Role"
+
+    AuthResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          description: JWT Bearer token
+        user:
+          $ref: "#/components/schemas/UserDTO"
+
+    UpdateUserStatusRequest:
+      type: object
+      required: [is_active]
+      properties:
+        is_active:
+          type: boolean
+          example: false
+
+    UpdateUserStatusData:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        is_active:
+          type: boolean
+        message:
+          type: string
+          example: Status pengguna berhasil diperbarui
+
+    # --- Products ---
+    Product:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        sku:
+          type: string
+          example: UREA-MUTIARA-16
+        name:
+          type: string
+          example: Pupuk Urea Mutiara 16-16-16
+        unit:
+          type: string
+          example: zak
+        is_active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateProductRequest:
+      type: object
+      required: [sku, name, unit]
+      properties:
+        sku:
+          type: string
+          maxLength: 64
+          description: "Kode unik produk. (Catatan: validasi Go membolehkan hingga 100 karakter, tetapi kolom DB `VARCHAR(64)`.)"
+          example: UREA-MUTIARA-16
+        name:
+          type: string
+          maxLength: 255
+          example: Pupuk Urea Mutiara 16-16-16
+        unit:
+          type: string
+          maxLength: 32
+          description: "Satuan produk, misal kg, ton, zak. (Catatan: validasi Go membolehkan hingga 50 karakter, tetapi kolom DB `VARCHAR(32)`.)"
+          example: zak
+
+    UpdateProductRequest:
+      type: object
+      required: [name, unit]
+      properties:
+        name:
+          type: string
+          maxLength: 255
+          example: Pupuk Urea Mutiara 16-16-16 (Updated)
+        unit:
+          type: string
+          maxLength: 32
+          example: kg
+        is_active:
+          type: boolean
+          nullable: true
+          description: Opsional. Jika tidak dikirim (`null`/omitted), nilai `is_active` sebelumnya dipertahankan.
+
+    # --- Suppliers ---
+    Supplier:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        contact_name:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        address:
+          type: string
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateSupplierRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 255
+          example: PT Pupuk Nusantara
+        contact_name:
+          type: string
+          maxLength: 255
+          example: Budi Santoso
+        email:
+          type: string
+          maxLength: 255
+          example: sales@pupuknusantara.co.id
+        phone:
+          type: string
+          maxLength: 64
+          example: "08123456789"
+        address:
+          type: string
+          example: Jl. Raya Industri No. 10, Gresik
+
+    UpdateSupplierRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 255
+        contact_name:
+          type: string
+          maxLength: 255
+        email:
+          type: string
+          maxLength: 255
+        phone:
+          type: string
+          maxLength: 64
+        address:
+          type: string
+        is_active:
+          type: boolean
+          nullable: true
+
+    # --- Procurement ---
+    PurchaseRequestItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        purchase_request_id:
+          type: integer
+          format: int64
+        product_id:
+          type: integer
+          format: int64
+        product_name:
+          type: string
+        product_sku:
+          type: string
+        quantity:
+          type: number
+          format: double
+        notes:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    PurchaseRequest:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        pr_number:
+          type: string
+          example: PR-202610-0001
+        status:
+          type: string
+          enum: [DRAFT, SUBMITTED, APPROVED, REJECTED]
+        notes:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PurchaseRequestItem"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreatePRItemRequest:
+      type: object
+      required: [product_id, quantity]
+      properties:
+        product_id:
+          type: integer
+          format: int64
+          minimum: 1
+        quantity:
+          type: number
+          format: double
+          exclusiveMinimum: true
+          minimum: 0
+        notes:
+          type: string
+
+    CreatePRRequest:
+      type: object
+      required: [items]
+      properties:
+        notes:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/CreatePRItemRequest"
+
+    PurchaseOrderItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        purchase_order_id:
+          type: integer
+          format: int64
+        product_id:
+          type: integer
+          format: int64
+        product_name:
+          type: string
+        product_sku:
+          type: string
+        quantity:
+          type: number
+          format: double
+        unit_price:
+          type: number
+          format: double
+        subtotal:
+          type: number
+          format: double
+        created_at:
+          type: string
+          format: date-time
+
+    PurchaseOrder:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        po_number:
+          type: string
+          example: PO-202610-0001
+        purchase_request_id:
+          type: integer
+          format: int64
+          nullable: true
+        supplier_id:
+          type: integer
+          format: int64
+        supplier_name:
+          type: string
+        status:
+          type: string
+          enum: [DRAFT, APPROVED, PARTIALLY_RECEIVED, COMPLETED, CANCELLED]
+        total_amount:
+          type: number
+          format: double
+        notes:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PurchaseOrderItem"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreatePOItemRequest:
+      type: object
+      required: [product_id, quantity, unit_price]
+      properties:
+        product_id:
+          type: integer
+          format: int64
+          minimum: 1
+        quantity:
+          type: number
+          format: double
+          exclusiveMinimum: true
+          minimum: 0
+        unit_price:
+          type: number
+          format: double
+          minimum: 0
+
+    CreatePORequest:
+      type: object
+      required: [supplier_id, items]
+      properties:
+        purchase_request_id:
+          type: integer
+          format: int64
+          nullable: true
+        supplier_id:
+          type: integer
+          format: int64
+          minimum: 1
+        notes:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/CreatePOItemRequest"
+
+    # --- Inventory & Goods Receipts ---
+    GoodsReceiptItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        goods_receipt_id:
+          type: integer
+          format: int64
+        purchase_order_item_id:
+          type: integer
+          format: int64
+        product_id:
+          type: integer
+          format: int64
+        product_name:
+          type: string
+        product_sku:
+          type: string
+        product_unit:
+          type: string
+        received_quantity:
+          type: number
+          format: double
+        accepted_quantity:
+          type: number
+          format: double
+        rejected_quantity:
+          type: number
+          format: double
+        rejection_reason:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    GoodsReceipt:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        gr_number:
+          type: string
+          example: GR-202610-0001
+        purchase_order_id:
+          type: integer
+          format: int64
+        po_number:
+          type: string
+        delivery_order_number:
+          type: string
+        receipt_date:
+          type: string
+          format: date-time
+        notes:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GoodsReceiptItem"
+        created_at:
+          type: string
+          format: date-time
+
+    CreateGRItemRequest:
+      type: object
+      required: [purchase_order_item_id, product_id, received_quantity, accepted_quantity, rejected_quantity]
+      properties:
+        purchase_order_item_id:
+          type: integer
+          format: int64
+          minimum: 1
+        product_id:
+          type: integer
+          format: int64
+          minimum: 1
+        received_quantity:
+          type: number
+          format: double
+          exclusiveMinimum: true
+          minimum: 0
+        accepted_quantity:
+          type: number
+          format: double
+          minimum: 0
+        rejected_quantity:
+          type: number
+          format: double
+          minimum: 0
+        rejection_reason:
+          type: string
+          description: Wajib diisi jika `rejected_quantity > 0`.
+
+    CreateGRRequest:
+      type: object
+      required: [purchase_order_id, items]
+      properties:
+        purchase_order_id:
+          type: integer
+          format: int64
+          minimum: 1
+        delivery_order_number:
+          type: string
+        notes:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/CreateGRItemRequest"
+
+    StockSummary:
+      type: object
+      properties:
+        product_id:
+          type: integer
+          format: int64
+        product_name:
+          type: string
+        product_sku:
+          type: string
+        product_unit:
+          type: string
+        total_in:
+          type: number
+          format: double
+        total_out:
+          type: number
+          format: double
+        current_stock:
+          type: number
+          format: double
+
+    InventoryTransaction:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        product_id:
+          type: integer
+          format: int64
+        product_name:
+          type: string
+        product_sku:
+          type: string
+        product_unit:
+          type: string
+        transaction_type:
+          type: string
+          enum: [IN, OUT, ADJUSTMENT]
+        reference_type:
+          type: string
+          example: GOODS_RECEIPT
+        reference_id:
+          type: integer
+          format: int64
+        reference_number:
+          type: string
+          example: GR-202610-0001
+        quantity:
+          type: number
+          format: double
+        notes:
+          type: string
+        created_at:
+          type: string
+          format: date-time
