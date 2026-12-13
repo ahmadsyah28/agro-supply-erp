@@ -1,0 +1,30 @@
+meta {
+  name: Update Product
+  type: http
+  seq: 4
+}
+
+put {
+  url: {{baseUrl}}/api/v1/products/{{productId}}
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "name": "Pupuk Urea Bruno Updated",
+    "unit": "kg"
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.status: eq success
+  res.body.data.name: eq Pupuk Urea Bruno Updated
+  res.body.data.unit: eq kg
+  res.body.data.is_active: eq true
+}

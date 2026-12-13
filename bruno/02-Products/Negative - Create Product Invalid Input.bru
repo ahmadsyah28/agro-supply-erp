@@ -1,0 +1,29 @@
+meta {
+  name: Negative - Create Product Invalid Input
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/v1/products
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "sku": "",
+    "name": "",
+    "unit": ""
+  }
+}
+
+assert {
+  res.status: eq 400
+  res.body.status: eq error
+  res.body.error.code: eq VALIDATION_ERROR
+}
