@@ -148,3 +148,126 @@ func TestProductService_GetByID(t *testing.T) {
 		t.Errorf("expected ErrInvalidID, got %v", err)
 	}
 }
+
+func TestProductService_List(t *testing.T) {
+	repo := newMockRepository()
+	service := NewService(repo)
+	ctx := context.Background()
+
+	// 1. Awalnya kosong
+	list, err := service.List(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(list) != 0 {
+		t.Errorf("expected 0 products, got %d", len(list))
+	}
+
+	// 2. Setelah tambah 2 produk
+	_, _ = service.Create(ctx, CreateProductRequest{SKU: "SKU-1", Name: "Produk 1", Unit: "kg"})
+	_, _ = service.Create(ctx, CreateProductRequest{SKU: "SKU-2", Name: "Produk 2", Unit: "zak"})
+
+	list, err = service.List(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(list) != 2 {
+		t.Errorf("expected 2 products, got %d", len(list))
+	}
+}
+
+func TestProductService_Update(t *testing.T) {
+	repo := newMockRepository()
+	service := NewService(repo)
+	ctx := context.Background()
+
+	created, _ := service.Create(ctx, CreateProductRequest{
+		SKU:  "PROD-UPD-01",
+		Name: "Pupuk Awal",
+		Unit: "kg",
+	})
+
+	// 1. Positive: Update tanpa mengirim is_active -> is_active tetap true
+	updated, err := service.Update(ctx, created.ID, UpdateProductRequest{
+		Name: "Pupuk Baru",
+		Unit: "zak",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if updated.Name != "Pupuk Baru" || updated.Unit != "zak" {
+		t.Errorf("unexpected updated values: %+v", updated)
+	}
+	if !updated.IsActive {
+		t.Errorf("expected IsActive to remain true when omitted")
+	}
+	if updated.SKU != "PROD-UPD-01" {
+		t.Errorf("expected SKU to remain immutable, got %s", updated.SKU)
+	}
+
+	// 2. Positive: Update dengan is_active = false
+	inactive := false
+	updated, err = service.Update(ctx, created.ID, UpdateProductRequest{
+		Name:     "Pupuk Nonaktif",
+		Unit:     "zak",
+		IsActive: &inactive,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if updated.IsActive {
+		t.Errorf("expected IsActive false, got true")
+	}
+
+	// 3. Negative: ID <= 0
+	_, err = service.Update(ctx, 0, UpdateProductRequest{Name: "A", Unit: "kg"})
+	if err != ErrInvalidID {
+		t.Errorf("expected ErrInvalidID, got %v", err)
+	}
+
+	// 4. Negative: Validasi gagal (nama kosong)
+	_, err = service.Update(ctx, created.ID, UpdateProductRequest{Name: "   ", Unit: "kg"})
+	if err == nil {
+		t.Errorf("expected validation error for empty name")
+	}
+
+	// 5. Negative: ID tidak ditemukan
+	_, err = service.Update(ctx, 999, UpdateProductRequest{Name: "A", Unit: "kg"})
+	if err != ErrNotFound {
+		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestProductService_Delete(t *testing.T) {
+	repo := newMockRepository()
+	service := NewService(repo)
+	ctx := context.Background()
+
+	created, _ := service.Create(ctx, CreateProductRequest{
+		SKU:  "PROD-DEL-01",
+		Name: "Pupuk Hapus",
+		Unit: "kg",
+	})
+
+	// 1. Positive: Soft delete menonaktifkan produk
+	if err := service.Delete(ctx, created.ID); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	p, err := service.GetByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("soft-deleted product should still exist: %v", err)
+	}
+	if p.IsActive {
+		t.Errorf("expected IsActive false after soft delete")
+	}
+
+	// 2. Negative: ID tidak valid
+	if err := service.Delete(ctx, -1); err != ErrInvalidID {
+		t.Errorf("expected ErrInvalidID, got %v", err)
+	}
+
+	// 3. Negative: ID tidak ditemukan
+	if err := service.Delete(ctx, 999); err != ErrNotFound {
+		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}

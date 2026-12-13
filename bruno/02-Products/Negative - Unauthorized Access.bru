@@ -1,0 +1,17 @@
+meta {
+  name: Negative - Unauthorized Access
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/api/v1/products
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 401
+  res.body.status: eq error
+  res.body.error.code: eq UNAUTHORIZED
+}
